@@ -1,41 +1,29 @@
 # Design Rationale {#design-rationale}
 
-`switon/http-cache` standardizes page caching at the HTTP boundary instead of scattering cache logic through
-controllers.
+## PageCache or ETag? {#core-choice}
 
-## See also {#see-also}
+| What must happen on a repeat GET? | Choose |
+| --- | --- |
+| Run the action and suppress an unchanged response body | `#[ETag]` from Switon HTTP |
+| Reuse a public result and skip the action on a hit | `#[PageCache]` with Redis |
 
-- [HTTP Cache Package](README.md) — usage, configuration, and first integration
-- [FAQ](faq.md#http-cache-faq) — common cache misses and setup questions
+PageCache supplies its own validator. On an eligible response it takes precedence
+over the HTTP ETag transformer. Adding both does not make a cache hit run the action.
 
----
+## Why check Redis before binding arguments? {#core-problem}
 
-## Core Problem {#core-problem}
+Binding a route ID to an entity can already involve a database query. `RequestReady`
+comes after request-level checks and before binding, so a hit can avoid that query too.
+Keep required access checks before lookup. A check inside the action only runs on misses.
 
-Page cache logic usually drifts into controller code, request state, and ad hoc `ETag` handling.
-That makes the cache key easy to get wrong and the behavior hard to audit across requests.
+## Why wait until headers are sent to store the result? {#primary-goal}
 
-## Primary Goal {#primary-goal}
+The action may return an array that becomes a JSON envelope or data for a template.
+At `HeadersSending` the filter can see the rendered bytes, content type, status and queued
+cookies. It can store the bytes and still change the outgoing status to 304.
 
-Keep page caching declarative on the action and keep the lifecycle work in the filter.
+## Which inputs deserve a separate entry? {#trade-off}
 
-- **Benefit:** the cache boundary stays visible at the handler.
-- **Benefit:** revalidation and storage behave the same across actions.
-- **Cost:** hidden state still has to be made explicit in the key.
-
-## Core Choice {#core-choice}
-
-The package separates cache lookup from cache storage across the HTTP lifecycle.
-
-- `Switon\Http\Event\RequestReady` handles cache lookup and revalidation
-- `Switon\Http\Event\HeadersSending` handles cache storage and response headers
-
-That split keeps the action simple and keeps cache state request-scoped.
-
-## Trade-Off {#trade-off}
-
-The package favors request-derived keys and Redis-shared page bodies over more flexible per-destination routing.
-
-- **Benefit:** repeated page responses are easy to reuse across processes.
-- **Benefit:** `304 Not Modified` stays aligned with HTTP semantics.
-- **Cost:** user-specific or session-specific variation must be designed into the key or kept out of page cache.
+A product ID in the path always distinguishes resources. A tracking parameter usually
+does not. Switon includes the host, path and HTML/JSON choice automatically and leaves
+query selection to the action. See [key examples](README.md#cache-key).
