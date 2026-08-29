@@ -23,6 +23,7 @@ use Switon\Core\Attribute\AiEntry;
  * - public response reuse before action execution: PageCacheFilter
  * - conditional requests without page storage: ETag
  *
+ * @see \Switon\Caching\SimpleCache Cache application data through PSR-16
  * @see \Switon\HttpCache\Filter\PageCacheFilter
  * @see \Switon\Http\Attribute\ETag
  */
