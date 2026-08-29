@@ -9,13 +9,15 @@ use Switon\Core\Attribute\AiEntry;
 
 /**
  * Reuse a public GET response before the action runs.
+ * HEAD can reuse a GET entry but never populates it on a miss.
  *
  * Requests with session cookies share the same entry. A response cookie prevents
  * storage on a miss. Keep personalized actions out of the page cache.
  *
  * The filter varies by action, host, path and JSON preference. List every additional
- * input that changes the result, for example #[PageCache(60, ['category', 'page'])].
- * A named entry such as ['version' => 'v2'] is a constant, not a request lookup.
+ * input that changes the result, for example `#[PageCache(60, ['category', 'page'])]`.
+ * Missing inputs and empty strings share the same cache key.
+ * A named entry such as `['version' => 'v2']` supplies a fixed value.
  *
  * Road-signs:
  * - public response reuse before action execution: PageCacheFilter
