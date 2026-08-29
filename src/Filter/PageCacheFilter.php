@@ -19,30 +19,37 @@ use Switon\Http\ResponseInterface;
 use Switon\HttpCache\Attribute\PageCache as PageCacheAttribute;
 use Switon\Redis\ClientInterface;
 
+use function array_map;
 use function explode;
 use function http_build_query;
+use function implode;
 use function in_array;
-use function is_array;
 use function is_int;
+use function is_string;
 use function ksort;
 use function max;
 use function md5;
+use function preg_match;
+use function rawurlencode;
 use function sprintf;
-use function str_contains;
 use function str_starts_with;
+use function strtolower;
 use function trim;
 
 /**
  * Caches controller action responses and serves conditional HTTP responses from Redis.
  *
- * Use when actions marked with #[PageCache] reuse Redis cache and ETag 304.
- * Cache lookup happens on RequestReady; cache persistence happens on HeadersSending.
+ * Use only for public representations. A hit skips argument binding, action interceptors
+ * and rendering. The host, path and JSON preference vary automatically. The action
+ * declares additional input keys. Cookies and user identity never partition entries.
  *
  * Road-signs:
- * - read/304 on RequestReady; write on HeadersSending
- * - PageCache attribute + Redis
+ * - GET and HEAD lookup before argument binding: RequestReady
+ * - rendered GET storage and conditional responses: HeadersSending
  *
  * @see \Switon\HttpCache\Attribute\PageCache
+ * @see \Switon\Http\Event\RequestReady
+ * @see \Switon\Http\Event\HeadersSending
  */
 class PageCacheFilter implements ContextAware
 {
@@ -133,61 +140,39 @@ class PageCacheFilter implements ContextAware
      */
     #[EventListener] public function onReady(RequestReady $event): void
     {
-        if (!in_array($this->request->verb(), ['GET', 'POST', 'HEAD'], true)) {
+        $verb = $this->request->verb();
+        if (!in_array($verb, ['GET', 'HEAD'], true)) {
             return;
         }
 
-        $controller = $event->controller;
-        $action = $event->action;
-
-        $key = $controller . '::' . $action;
+        $key = $event->controller . '::' . $event->action;
         if (($pageCache = $this->pageCaches[$key] ?? null) === null) {
             $pageCache = $this->pageCaches[$key] = $this->getPageCache($event->method);
         }
 
-        if ($pageCache === false) {
+        if ($pageCache === false || $pageCache->ttl <= 0) {
             return;
         }
 
         $context = $this->getContext();
-
-        $context->ttl = $pageCache->ttl;
-
-        $key = '';
-        if ($pageCache->key !== null) {
-            $key = $pageCache->key;
-            if (is_array($key)) {
-                $params = [];
-                foreach ((array)$pageCache->key as $k => $v) {
-                    if (is_int($k)) {
-                        $param_name = $v;
-                        $param_value = $this->request->get($param_name, '');
-                    } else {
-                        $param_name = $k;
-                        $param_value = $v;
-                    }
-
-                    if ($param_value !== '') {
-                        $params[$param_name] = $param_value;
-                    }
-                }
-
-                ksort($params);
-                $key = http_build_query($params);
+        // HEAD may reuse GET bytes for Content-Length, but a HEAD miss must never populate GET.
+        $context->ttl = $verb === 'GET' ? $pageCache->ttl : null;
+        $params = [];
+        foreach ($pageCache->key ?? [] as $name => $value) {
+            if (is_int($name)) {
+                $name = $value;
+                $value = $this->request->get($name, '');
+            }
+            if ($value !== '') {
+                $params[$name] = $value;
             }
         }
-
-        $handler = $controller . '::' . $action;
-        if ($key === '') {
-            $context->key = $this->prefix . $handler;
-        } else {
-            $context->key = $this->prefix . $handler . ':' . $key;
-        }
-
-        $accept = $this->request->header('accept');
-        if ($accept !== null && str_contains($accept, 'application/json')) {
-            $context->key .= ':json';
-        }
+        ksort($params);
+        $query = http_build_query($params);
+        $context->key = $this->prefix . $key . ':' . rawurlencode(strtolower($this->request->host()))
+            . ':' . rawurlencode($this->request->path())
+            . ($this->request->wantsJson() ? ':json' : ':html')
+            . ($query === '' ? '' : ':' . $query);
 
         $context->if_none_match = $this->request->header('if-none-match') ?? '';
 
@@ -196,6 +181,12 @@ class PageCacheFilter implements ContextAware
         }
 
         if ($this->ifNoneMatchContains($context->if_none_match, (string)$etag)) {
+            $this->varyResponse();
+            $context->cache_used = true;
+            $this->response->setHeader('ETag', $this->normalizeEtag((string)$etag));
+            $ttl = max($this->redisCache->ttl($context->key), 1);
+            $this->response->setHeader('Cache-Control', "max-age=$ttl");
+            $this->response->setHeader('Expires', gmdate('D, d M Y H:i:s', time() + $ttl) . ' GMT');
             $this->response->setStatus(304, 'Not Modified');
             $this->response->setContent('');
             throw StopFlow::because('Not Modified - ETag match');
@@ -204,25 +195,50 @@ class PageCacheFilter implements ContextAware
         if (!$cache = $this->redisCache->hGetAll($context->key)) {
             return;
         }
+        if (!isset($cache['etag'], $cache['content'])) {
+            return;
+        }
 
-        $this->response->setHeader('ETag', $this->normalizeEtag($cache['etag'] ?? ''));
+        $contentType = (string)($cache['content-type'] ?? '') ?: 'text/plain';
+        $acceptEncoding = $this->request->header('accept-encoding') ?? '';
+        $gzip = preg_match('/(?:^|,)\s*gzip\s*(?:;\s*q\s*=\s*([0-9.]+)\s*)?(?:,|$)/i', $acceptEncoding, $matches)
+            && (float)($matches[1] ?? 1) > 0;
+        $raw = (string)$cache['content'];
+        $body = $gzip ? $raw : gzdecode($raw);
+        if ($body === false) {
+            return;
+        }
 
+        $this->varyResponse();
+        $this->response->setHeader('ETag', $this->normalizeEtag((string)$cache['etag']));
         $ttl = max($this->redisCache->ttl($context->key), 1);
         $this->response->setHeader('Cache-Control', "max-age=$ttl");
         $this->response->setHeader('Expires', gmdate('D, d M Y H:i:s', time() + $ttl) . ' GMT');
-
-        $contentType = (string)($cache['content-type'] ?? 'text/plain');
-
-        $acceptEncoding = $this->request->header('accept-encoding') ?? '';
-        if (str_contains($acceptEncoding, 'gzip')) {
+        if ($gzip) {
             $this->response->setHeader('Content-Encoding', 'gzip');
-            $this->response->raw($cache['content'], $contentType);
-        } else {
-            $this->response->raw(gzdecode($cache['content']), $contentType);
         }
+        $this->response->raw($body, $contentType);
         $context->cache_used = true;
 
         throw StopFlow::because('Page cache hit');
+    }
+
+    /** Add representation-varying request headers unless `Vary` is already `*`. */
+    protected function varyResponse(): void
+    {
+        $vary = trim($this->response->getHeader('Vary') ?? '');
+        if ($vary === '*') {
+            return;
+        }
+
+        $fields = $vary === '' ? [] : array_map('trim', explode(',', $vary));
+        $existing = array_map('strtolower', $fields);
+        foreach (['Accept', 'X-Requested-With', 'Accept-Encoding'] as $field) {
+            if (!in_array(strtolower($field), $existing, true)) {
+                $fields[] = $field;
+            }
+        }
+        $this->response->setHeader('Vary', implode(', ', $fields));
     }
 
     /**
@@ -238,31 +254,46 @@ class PageCacheFilter implements ContextAware
             return;
         }
 
-        if ($this->response->getStatusCode() !== 200) {
+        if ($this->response->getStatusCode() !== 200
+            || $this->response->hasFile() || $this->response->isChunked()
+            || $this->response->getCookies() !== [] || $this->response->hasHeader('Set-Cookie')
+            || $this->response->hasHeader('Content-Encoding')
+            || preg_match('/(?:^|,)\s*(?:private|no-store|no-cache|max-age\s*=\s*0(?![\d.]))/i', $this->response->getHeader('Cache-Control') ?? '')
+        ) {
             return;
         }
 
-        $content = $this->response->getContent() ?? '';
+        $content = $this->response->getContent();
+        if (!is_string($content)) {
+            return;
+        }
         $etag = $this->formatEtag($content);
 
-        $this->redisCache->hMSet(
+        $stored = $this->redisCache->hMSet(
             $context->key,
             [
                 'ttl' => $context->ttl,
                 'etag' => $etag,
-                'content-type' => $this->response->getHeader('Content-Type'),
+                'content-type' => $this->response->getHeader('Content-Type') ?? 'text/plain',
                 'content' => gzencode($content)
             ]
         );
-        $this->redisCache->expire($context->key, $context->ttl);
+        if (!$stored) {
+            return;
+        }
+        if (!$this->redisCache->expire($context->key, $context->ttl)) {
+            // A new hash without an expiry could serve stale content indefinitely.
+            $this->redisCache->del($context->key);
+            return;
+        }
 
+        $this->varyResponse();
+        $this->response->setHeader('ETag', $etag);
+        $this->response->setHeader('Cache-Control', "max-age=$context->ttl");
+        $this->response->setHeader('Expires', gmdate('D, d M Y H:i:s', time() + $context->ttl) . ' GMT');
         if ($this->ifNoneMatchContains($context->if_none_match, $etag)) {
             $this->response->setStatus(304, 'Not Modified');
             $this->response->setContent('');
-        } else {
-            $this->response->setHeader('Cache-Control', "max-age=$context->ttl");
-            $this->response->setHeader('Expires', gmdate('D, d M Y H:i:s', time() + $context->ttl) . ' GMT');
-            $this->response->setHeader('ETag', $etag);
         }
     }
 }

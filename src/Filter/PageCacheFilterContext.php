@@ -14,7 +14,7 @@ namespace Switon\HttpCache\Filter;
  */
 class PageCacheFilterContext
 {
-    /** Cache lifetime in seconds. */
+    /** Write lifetime in seconds. Null leaves HEAD and unmarked requests read-only. */
     public ?int $ttl = null;
 
     /** Resolved Redis hash key for the current request. */
@@ -23,6 +23,6 @@ class PageCacheFilterContext
     /** Incoming If-None-Match header value. */
     public string $if_none_match;
 
-    /** Indicates whether response content was served from cache. */
+    /** True when Redis supplied the body or satisfied a conditional request. */
     public bool $cache_used = false;
 }
